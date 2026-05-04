@@ -21,12 +21,12 @@ import (
 
 const (
 	defaultRPC    = "" // must be set via RPC_URL environment variable
-	defaultVault  = "0xFf22361Ca2590761A2429D4127b7FF25E79fdC04"
-	defaultYield  = "0x0258787Eb97DD01436B562943D8ca85B772D7b98"
-	defaultNavEng = "0xBc494b33Cd67e8033644608876b10BB84d0eDF55"
+	defaultVault  = "0x19ebb35279A16207Ec4ba82799CC64715065F7F6"
+	defaultYield  = "0x6aD038cA6C04e885630851278ca0a856Ad9a66Cc"
+	defaultNavEng = "0xfEd839B6BA09c1aBf4C768abA0ECA50746E4eca9"
 	// FeedVerifier is the oracle the StakingVault actually reads via IFeedVerifier.priceOf(feedId).
-	defaultFeedVerifier = "0xCd9DC3EFaE333Be42d9CbAc0B4F8A4af8f3C8f3D"
-	defaultFeedId       = "0x000700f43b35146a1cb16373ac6225ad597535e928e6dc4d179c3b4225f2b6d3"
+	defaultFeedVerifier = "0xdF4ab20fA7752Be52E41e42F1FD667f37964d6a3"
+	defaultFeedId       = "0x0007c8ed155d952e003b1e15ce7666fea785cfbe216577d578fce3920e997271"
 )
 
 // ── Precomputed event topics and selectors ────────────────────────────────────
@@ -646,7 +646,14 @@ func locateBlockRange(client *rpcClient, startTS, endTS int64) (uint64, uint64, 
 }
 
 func lowerBoundBlock(client *rpcClient, latest uint64, target int64) (uint64, error) {
-	lo, hi := uint64(0), latest
+	// Estimate starting point: ~12s per block on mainnet, 3x safety margin
+	windowSecs := time.Now().Unix() - target + 7200
+	blocksBack := uint64(windowSecs/12) * 3
+	lo := uint64(0)
+	if latest > blocksBack {
+		lo = latest - blocksBack
+	}
+	hi := latest
 	for lo < hi {
 		mid := (lo + hi) / 2
 		ts, err := client.blockTimestamp(mid)
@@ -680,6 +687,7 @@ func upperBoundBlock(client *rpcClient, start, latest uint64, target int64) (uin
 }
 
 func (c *rpcClient) blockTimestamp(blockNumber uint64) (int64, error) {
+	time.Sleep(100 * time.Millisecond) // avoid rate limiting on free-tier RPCs
 	payload, err := c.call("eth_getBlockByNumber", []interface{}{fmt.Sprintf("0x%x", blockNumber), false})
 	if err != nil {
 		return 0, err
@@ -744,36 +752,42 @@ func (c *rpcClient) logsChunk(startBlock, endBlock uint64, address string, topic
 }
 
 func (c *rpcClient) call(method string, params []interface{}) (json.RawMessage, error) {
-	c.nextID++
-	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: c.nextID, Method: method, Params: params})
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.http.Post(c.url, "application/json", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			_ = resp.Body.Close()
+	const maxRetries = 5
+	delay := 500 * time.Millisecond
+	for attempt := 0; attempt < maxRetries; attempt++ {
+		c.nextID++
+		body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: c.nextID, Method: method, Params: params})
+		if err != nil {
+			return nil, err
 		}
-	}()
-	if resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("rpc status %s: %s", resp.Status, strings.TrimSpace(string(data)))
+		resp, err := c.http.Post(c.url, "application/json", bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode == 429 {
+			fmt.Printf("rate limited, retrying in %s...\n", delay)
+			time.Sleep(delay)
+			delay *= 2
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("rpc status %s: %s", resp.Status, strings.TrimSpace(string(data)))
+		}
+		var decoded rpcResponse
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			return nil, err
+		}
+		if decoded.Error != nil {
+			return nil, fmt.Errorf("rpc error %d: %s", decoded.Error.Code, decoded.Error.Message)
+		}
+		return decoded.Result, nil
 	}
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	var decoded rpcResponse
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return nil, err
-	}
-	if decoded.Error != nil {
-		return nil, fmt.Errorf("rpc error %d: %s", decoded.Error.Code, decoded.Error.Message)
-	}
-	return decoded.Result, nil
+	return nil, fmt.Errorf("rpc %s: exceeded %d retries due to rate limiting", method, maxRetries)
 }
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
