@@ -1,0 +1,11 @@
+# Binary
+vault-scan
+
+# Backup files
+*.bak
+
+# IDE
+.idea/
+
+# Environment variables
+.env

@@ -1,0 +1,852 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"io"
+	"math/big"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"time"
+)
+
+// ── Contract addresses (Sepolia defaults) ─────────────────────────────────────
+
+const (
+	defaultRPC    = "" // must be set via RPC_URL environment variable
+	defaultVault  = "0xFf22361Ca2590761A2429D4127b7FF25E79fdC04"
+	defaultYield  = "0x0258787Eb97DD01436B562943D8ca85B772D7b98"
+	defaultNavEng = "0xBc494b33Cd67e8033644608876b10BB84d0eDF55"
+	// FeedVerifier is the oracle the StakingVault actually reads via IFeedVerifier.priceOf(feedId).
+	defaultFeedVerifier = "0xCd9DC3EFaE333Be42d9CbAc0B4F8A4af8f3C8f3D"
+	defaultFeedId       = "0x000700f43b35146a1cb16373ac6225ad597535e928e6dc4d179c3b4225f2b6d3"
+)
+
+// ── Precomputed event topics and selectors ────────────────────────────────────
+
+const (
+	transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+	// ERC-4626: Deposit(address indexed sender, address indexed owner, uint256 assets, uint256 shares)
+	depositTopic = "0xdcbc1c05240f31ff3ad067ef1ee35ce4997762752e3a095284754544f4c709d7"
+	// ERC-4626: Withdraw(address indexed sender, address indexed receiver, address indexed owner, uint256 assets, uint256 shares)
+	withdrawTopic = "0xfbde797d201c681b91056529119e0b02407c7bb96a4a2c75c01fc9667232c8db"
+
+	// HastraNavEngine: RateUpdated(int192 indexed rate, uint256 totalSupply, uint256 totalTVL, uint256 indexed timestamp)
+	rateUpdatedTopic = "0xce568f0e96595181b7d4a837b062d1daf6c0a1ef743d9ada97f7b9153b34c5b2"
+	// HastraNavEngine.getRate() selector = keccak256("getRate()")[0:4]
+	getRateSelector = "0x679aefce"
+	// IFeedVerifier.priceOf(bytes32) selector = keccak256("priceOf(bytes32)")[0:4]
+	// This is what StakingVault.getVerifiedNav() actually calls — the authoritative source.
+	priceOfSelector = "0xeec332fd"
+)
+
+var (
+	rewardsTopic = "0xd08f649d9d8d8398b8cb9f2ba4280f3f688dbc61c92d7d2ef89b1e81f0d71f19"
+	zeroTopic    = "0x" + strings.Repeat("0", 64)
+	navPrecision = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
+)
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+type rpcClient struct {
+	url    string
+	http   *http.Client
+	nextID int
+}
+
+type rpcRequest struct {
+	JSONRPC string      `json:"jsonrpc"`
+	ID      int         `json:"id"`
+	Method  string      `json:"method"`
+	Params  interface{} `json:"params"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      int             `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *rpcError       `json:"error"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type blockResp struct {
+	Timestamp string `json:"timestamp"`
+}
+
+type logEntry struct {
+	Address         string   `json:"address"`
+	Topics          []string `json:"topics"`
+	Data            string   `json:"data"`
+	BlockNumber     string   `json:"blockNumber"`
+	TransactionHash string   `json:"transactionHash"`
+	BlockHash       string   `json:"blockHash"`
+}
+
+// mintBurnRow is one Deposit or Withdraw with its inline NAV verification.
+//
+// Column semantics:
+//
+//	Deposit:  WYLDS = wYLDS deposited (in),    PRIME = PRIME minted,    OracleCalc = oracle-expected PRIME
+//	Withdraw: WYLDS = wYLDS returned (out),    PRIME = PRIME burned,    OracleCalc = oracle-expected wYLDS
+type mintBurnRow struct {
+	Kind        string
+	TxHash      string
+	Block       uint64
+	Timestamp   time.Time
+	WYLDS       *big.Int // wYLDS side of the trade
+	PRIME       *big.Int // PRIME side of the trade
+	FVNav       *big.Int // FeedVerifier.priceOf() at tx block — what the vault actually used
+	EngineRate  *big.Int // HastraNavEngine.getRate() at same block
+	OracleCalc  *big.Int // oracle-computed counterpart to verify against PRIME (deposit) or WYLDS (withdraw)
+	Drift       *big.Int // |OracleCalc - actual output|
+	Match       bool
+	OracleDelta *big.Int // FeedVerifier - HastraNavEngine (signed, in 1e18 units)
+}
+
+// otherRow covers non-deposit/withdraw events shown in the supplementary log.
+type otherRow struct {
+	Kind      string
+	TxHash    string
+	Timestamp time.Time
+	Details   string
+}
+
+// navRateEvent is one RateUpdated emission from HastraNavEngine.
+type navRateEvent struct {
+	Block     uint64
+	Timestamp time.Time
+	Rate      *big.Int
+	Supply    *big.Int
+	TVL       *big.Int
+}
+
+const tmplHTML = `
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Vault NAV Dashboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 20px; background: #0f172a; color: #f8fafc; }
+        h1, h2 { color: #38bdf8; }
+        table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 14px; }
+        th, td { border: 1px solid #334155; padding: 10px; text-align: left; }
+        th { background: #1e293b; color: #cbd5e1; }
+        tr:nth-child(even) { background-color: #0f172a; }
+        tr:nth-child(odd) { background-color: #1e293b; }
+        .mismatch { color: #ef4444; font-weight: bold; }
+        .ok { color: #22c55e; font-weight: bold; }
+        .chart-container { width: 100%; height: 500px; margin-bottom: 40px; background: #1e293b; padding: 20px; border-radius: 8px; box-sizing: border-box; }
+        .container { max-width: 1200px; margin: 0 auto; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Vault NAV Dashboard</h1>
+        
+        <div class="chart-container">
+            <canvas id="navChart"></canvas>
+        </div>
+
+        <h2>Mint / Burn Verifications</h2>
+        <table>
+            <tr>
+                <th>Time</th>
+                <th>Type</th>
+                <th>wYLDS</th>
+                <th>PRIME</th>
+                <th>FV-NAV</th>
+                <th>ENG-NAV</th>
+                <th>Oracle Calc</th>
+                <th>Drift</th>
+                <th>Status</th>
+            </tr>
+            {{range .MintBurns}}
+            <tr>
+                <td>{{.Timestamp.Format "2006-01-02 15:04:05"}}</td>
+                <td>{{.Kind}}</td>
+                <td>{{format6 .WYLDS}}</td>
+                <td>{{format6 .PRIME}}</td>
+                <td>{{formatNav .FVNav}}</td>
+                <td>{{formatNav .EngineRate}}</td>
+                <td>{{format6 .OracleCalc}}</td>
+                <td>{{format6 .Drift}}</td>
+                <td class="{{if .Match}}ok{{else}}mismatch{{end}}">{{if .Match}}OK{{else}}MISMATCH{{end}}</td>
+            </tr>
+            {{else}}
+            <tr>
+                <td colspan="9" style="text-align: center;">No mint/burns in this window</td>
+            </tr>
+            {{end}}
+        </table>
+    </div>
+
+    <script>
+        const ctx = document.getElementById('navChart').getContext('2d');
+        const data = {
+            labels: [
+                {{range .NavRates}}'{{.Timestamp.Format "Jan 02 15:04"}}',{{end}}
+            ],
+            datasets: [{
+                label: 'NAV Rate (HastraNavEngine)',
+                data: [
+                    {{range .NavRates}}{{formatNavFloat .Rate}},{{end}}
+                ],
+                borderColor: '#38bdf8',
+                backgroundColor: 'rgba(56, 189, 248, 0.2)',
+                borderWidth: 2,
+                pointBackgroundColor: '#38bdf8',
+                tension: 0.3,
+                fill: true
+            }]
+        };
+        new Chart(ctx, {
+            type: 'line',
+            data: data,
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: {
+                    legend: { labels: { color: '#f8fafc' } }
+                },
+                scales: {
+                    x: {
+                        ticks: { color: '#cbd5e1' },
+                        grid: { color: '#334155' }
+                    },
+                    y: {
+                        ticks: { color: '#cbd5e1' },
+                        grid: { color: '#334155' }
+                    }
+                }
+            }
+        });
+    </script>
+</body>
+</html>
+`
+
+// ── main ─────────────────────────────────────────────────────────────────────
+
+func main() {
+	rpcURL := os.Getenv("RPC_URL")
+	if rpcURL == "" {
+		fatal("RPC_URL environment variable is required")
+	}
+	vault := strings.ToLower(getenv("VAULT_ADDRESS", defaultVault))
+	yieldVault := strings.ToLower(getenv("YIELD_VAULT_ADDRESS", defaultYield))
+	navEngine := strings.ToLower(getenv("NAV_ENGINE_ADDRESS", defaultNavEng))
+	feedVerifier := strings.ToLower(getenv("FEED_VERIFIER_ADDRESS", defaultFeedVerifier))
+	feedId := getenv("NAV_FEED_ID", defaultFeedId)
+
+	// Window resolution order:
+	//   1. START_UTC + END_UTC (RFC3339) — explicit range
+	//   2. WINDOW_HOURS (integer) — rolling window ending now, default 24
+	end := time.Now().UTC()
+	windowHours := 128
+	if h := os.Getenv("WINDOW_HOURS"); h != "" {
+		n := 0
+		_, _ = fmt.Sscanf(h, "%d", &n)
+		if n <= 0 {
+			fatal("WINDOW_HOURS must be a positive integer")
+		}
+		windowHours = n
+	}
+	start := end.Add(-time.Duration(windowHours) * time.Hour)
+	if s := os.Getenv("START_UTC"); s != "" {
+		t, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			fatal("invalid START_UTC: %v", err)
+		}
+		start = t
+	}
+	if e := os.Getenv("END_UTC"); e != "" {
+		t, err := time.Parse(time.RFC3339, e)
+		if err != nil {
+			fatal("invalid END_UTC: %v", err)
+		}
+		end = t
+	}
+	if !end.After(start) {
+		fatal("END_UTC must be after START_UTC")
+	}
+
+	client := &rpcClient{
+		url: rpcURL,
+		http: &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			},
+		},
+	}
+
+	startBlock, endBlock, err := locateBlockRange(client, start.Unix(), end.Unix())
+	if err != nil {
+		fatal("locate block range: %v", err)
+	}
+
+	fmt.Printf("RPC:          %s\n", rpcURL)
+	fmt.Printf("Vault:        %s\n", vault)
+	fmt.Printf("YieldVault:   %s\n", yieldVault)
+	fmt.Printf("NavEngine:    %s\n", navEngine)
+	fmt.Printf("FeedVerifier: %s\n", feedVerifier)
+	fmt.Printf("FeedId:       %s\n", feedId)
+	fmt.Printf("Window:       %s  ->  %s\n", start.Format(time.RFC3339), end.Format(time.RFC3339))
+	fmt.Printf("Blocks:       %d  ->  %d\n\n", startBlock, endBlock)
+
+	// ── Collect data ──────────────────────────────────────────────────────────
+	mintBurns, err := collectMintBurns(client, vault, feedVerifier, feedId, navEngine, startBlock, endBlock)
+	if err != nil {
+		fatal("collect mint/burns: %v", err)
+	}
+	navRates, err := collectNavRates(client, navEngine, startBlock, endBlock)
+	if err != nil {
+		fatal("collect nav rates: %v", err)
+	}
+	others, err := collectOtherEvents(client, vault, yieldVault, startBlock, endBlock)
+	if err != nil {
+		fatal("collect other events: %v", err)
+	}
+
+	fmt.Printf("Collected %d mint/burns, %d nav rates, %d other events.\n", len(mintBurns), len(navRates), len(others))
+
+	// ── Web Dashboard GUI ──────────────────────────────────────────
+	fmt.Println("\n======================================================================")
+	fmt.Println(" Starting Web Dashboard GUI on http://localhost:8080")
+	fmt.Println(" Open your browser to view the graph and table!")
+	fmt.Println(" Press Ctrl+C to stop")
+	fmt.Println("======================================================================")
+
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		tmpl, err := template.New("dashboard").Funcs(template.FuncMap{
+			"format6":   format6,
+			"formatNav": formatNav,
+			"formatNavFloat": func(v *big.Int) float64 {
+				if v == nil {
+					return 0
+				}
+				f := new(big.Float).SetInt(v)
+				p := new(big.Float).SetInt(navPrecision)
+				val, _ := new(big.Float).Quo(f, p).Float64()
+				return val
+			},
+		}).Parse(tmplHTML)
+
+		if err != nil {
+			http.Error(w, "Template error: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		data := struct {
+			MintBurns []mintBurnRow
+			NavRates  []navRateEvent
+			Others    []otherRow
+		}{
+			MintBurns: mintBurns,
+			NavRates:  navRates,
+			Others:    others,
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if err := tmpl.Execute(w, data); err != nil {
+			fmt.Printf("Template execute error: %v\n", err)
+		}
+	})
+
+	port := getenv("PORT", "8080")
+	fmt.Printf("Listening on :%s\n", port)
+	if err := http.ListenAndServe(":"+port, nil); err != nil {
+		fmt.Printf("HTTP server error: %v\n", err)
+	}
+}
+
+// ── Data collection ───────────────────────────────────────────────────────────
+
+// collectMintBurns fetches Deposit and Withdraw events, then for each one calls
+// FeedVerifier.priceOf(feedId) at that exact block — the same oracle path the vault uses.
+// It also calls HastraNavEngine.getRate() at the same block to show oracle divergence.
+func collectMintBurns(client *rpcClient, vault, feedVerifier, feedId, navEngine string, startBlock, endBlock uint64) ([]mintBurnRow, error) {
+	var rows []mintBurnRow
+
+	deps, err := client.logs(startBlock, endBlock, vault, []interface{}{depositTopic})
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range deps {
+		row, err := buildMintBurnRow(client, feedVerifier, feedId, navEngine, e, "Deposit")
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+
+	withs, err := client.logs(startBlock, endBlock, vault, []interface{}{withdrawTopic})
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range withs {
+		row, err := buildMintBurnRow(client, feedVerifier, feedId, navEngine, e, "Withdraw")
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Timestamp.Before(rows[j].Timestamp) })
+	return rows, nil
+}
+
+func buildMintBurnRow(client *rpcClient, feedVerifier, feedId, navEngineAddr string, e logEntry, kind string) (mintBurnRow, error) {
+	ts, err := client.blockTime(e.BlockHash)
+	if err != nil {
+		return mintBurnRow{}, err
+	}
+	bn, _ := hexToUint64(e.BlockNumber)
+
+	// ERC-4626 Deposit / Withdraw event data layout: [assets uint256][shares uint256]
+	assets := parseWord(e.Data, 0)
+	shares := parseWord(e.Data, 1)
+
+	// Query FeedVerifier.priceOf(feedId) — the same call StakingVault.getVerifiedNav() makes.
+	nav, err := client.callPriceOf(bn, feedVerifier, feedId)
+	if err != nil {
+		return mintBurnRow{}, fmt.Errorf("priceOf at block %d: %w", bn, err)
+	}
+
+	// Also query HastraNavEngine.getRate() at the same block to show oracle divergence.
+	engineRate, err := client.callGetRate(bn, navEngineAddr)
+	if err != nil {
+		engineRate = big.NewInt(0) // non-fatal: show zero if unavailable
+	}
+	oracleDelta := new(big.Int).Sub(nav, engineRate) // signed: FeedVerifier - NavEngine
+
+	// Assign wYLDS and PRIME sides, and compute oracle-expected counterpart.
+	var wylds, prime, oracleCalc *big.Int
+	if kind == "Deposit" {
+		wylds = assets // wYLDS deposited
+		prime = shares // PRIME minted
+		if nav.Sign() > 0 {
+			// oracle says: PRIME_calc = wYLDS * 1e18 / nav
+			oracleCalc = new(big.Int).Div(new(big.Int).Mul(assets, navPrecision), nav)
+		}
+	} else {
+		wylds = assets // wYLDS returned
+		prime = shares // PRIME burned
+		if nav.Sign() > 0 {
+			// oracle says: wYLDS_calc = PRIME * nav / 1e18
+			oracleCalc = new(big.Int).Div(new(big.Int).Mul(shares, nav), navPrecision)
+		}
+	}
+
+	// For drift: Deposit checks PRIME minted vs oracle-calc PRIME.
+	//            Withdraw checks wYLDS returned vs oracle-calc wYLDS.
+	var actual *big.Int
+	if kind == "Deposit" {
+		actual = prime
+	} else {
+		actual = wylds
+	}
+
+	drift := new(big.Int)
+	match := false
+	if oracleCalc != nil {
+		drift = new(big.Int).Abs(new(big.Int).Sub(oracleCalc, actual))
+		match = drift.Cmp(big.NewInt(1)) <= 0 // +-1 unit rounding tolerance
+	}
+
+	return mintBurnRow{
+		Kind: kind, TxHash: e.TransactionHash, Block: bn, Timestamp: ts,
+		WYLDS: wylds, PRIME: prime, FVNav: nav, EngineRate: engineRate,
+		OracleCalc: oracleCalc, Drift: drift, Match: match, OracleDelta: oracleDelta,
+	}, nil
+}
+
+// collectNavRates fetches RateUpdated events from HastraNavEngine.
+func collectNavRates(client *rpcClient, navEngine string, startBlock, endBlock uint64) ([]navRateEvent, error) {
+	entries, err := client.logs(startBlock, endBlock, navEngine, []interface{}{rateUpdatedTopic})
+	if err != nil {
+		return nil, err
+	}
+	var result []navRateEvent
+	for _, e := range entries {
+		ts, err := client.blockTime(e.BlockHash)
+		if err != nil {
+			return nil, err
+		}
+		bn, _ := hexToUint64(e.BlockNumber)
+		// RateUpdated layout: topics[1]=rate (int192 indexed), topics[2]=timestamp (indexed)
+		//                     data word 0=totalSupply, data word 1=totalTVL
+		result = append(result, navRateEvent{
+			Block:     bn,
+			Timestamp: ts,
+			Rate:      hexToBig(e.Topics[1]),
+			Supply:    parseWord(e.Data, 0),
+			TVL:       parseWord(e.Data, 1),
+		})
+	}
+	return result, nil
+}
+
+// collectOtherEvents gathers PRIME mints/burns, wYLDS transfers, and reward events.
+func collectOtherEvents(client *rpcClient, vault, yieldVault string, startBlock, endBlock uint64) ([]otherRow, error) {
+	var rows []otherRow
+
+	add := func(entries []logEntry, kind string, detail func(logEntry) string) error {
+		for _, e := range entries {
+			ts, err := client.blockTime(e.BlockHash)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, otherRow{Kind: kind, TxHash: e.TransactionHash, Timestamp: ts, Details: detail(e)})
+		}
+		return nil
+	}
+
+	mints, err := client.logs(startBlock, endBlock, vault, []interface{}{transferTopic, zeroTopic})
+	if err != nil {
+		return nil, err
+	}
+	if err := add(mints, "PRIME Mint", func(e logEntry) string {
+		return fmt.Sprintf("to=%s amount=%s", topicAddress(e.Topics[2]), format6(hexToBig(e.Data)))
+	}); err != nil {
+		return nil, err
+	}
+
+	burns, err := client.logs(startBlock, endBlock, vault, []interface{}{transferTopic, nil, zeroTopic})
+	if err != nil {
+		return nil, err
+	}
+	if err := add(burns, "PRIME Burn", func(e logEntry) string {
+		return fmt.Sprintf("from=%s amount=%s", topicAddress(e.Topics[1]), format6(hexToBig(e.Data)))
+	}); err != nil {
+		return nil, err
+	}
+
+	wIn, err := client.logs(startBlock, endBlock, yieldVault, []interface{}{transferTopic, nil, addressTopic(vault)})
+	if err != nil {
+		return nil, err
+	}
+	if err := add(wIn, "wYLDS In", func(e logEntry) string {
+		return fmt.Sprintf("from=%s amount=%s", topicAddress(e.Topics[1]), format6(hexToBig(e.Data)))
+	}); err != nil {
+		return nil, err
+	}
+
+	wOut, err := client.logs(startBlock, endBlock, yieldVault, []interface{}{transferTopic, addressTopic(vault)})
+	if err != nil {
+		return nil, err
+	}
+	if err := add(wOut, "wYLDS Out", func(e logEntry) string {
+		return fmt.Sprintf("to=%s amount=%s", topicAddress(e.Topics[2]), format6(hexToBig(e.Data)))
+	}); err != nil {
+		return nil, err
+	}
+
+	rwds, err := client.logs(startBlock, endBlock, vault, []interface{}{rewardsTopic})
+	if err != nil {
+		return nil, err
+	}
+	if err := add(rwds, "RewardsDistributed", func(e logEntry) string {
+		return fmt.Sprintf("amount=%s", format6(parseWord(e.Data, 0)))
+	}); err != nil {
+		return nil, err
+	}
+
+	return rows, nil
+}
+
+// ── RPC helpers ───────────────────────────────────────────────────────────────
+
+// callPriceOf calls FeedVerifier.priceOf(feedId) at a specific block via eth_call.
+// This is the authoritative oracle path: StakingVault.getVerifiedNav() → IFeedVerifier.priceOf(navFeedId).
+func (c *rpcClient) callPriceOf(blockNum uint64, feedVerifier, feedId string) (*big.Int, error) {
+	// ABI-encode priceOf(bytes32): selector (4 bytes) + feedId (32 bytes, no padding needed)
+	clean := strings.TrimPrefix(feedId, "0x")
+	if len(clean) != 64 {
+		return nil, fmt.Errorf("invalid feedId length: %d", len(clean))
+	}
+	data := priceOfSelector + clean
+	payload, err := c.call("eth_call", []interface{}{
+		map[string]string{"to": feedVerifier, "data": data},
+		fmt.Sprintf("0x%x", blockNum),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var hexVal string
+	if err := json.Unmarshal(payload, &hexVal); err != nil {
+		return nil, err
+	}
+	if hexVal == "0x" || hexVal == "" {
+		return big.NewInt(0), nil
+	}
+	return hexToBig(hexVal), nil
+}
+
+// callGetRate calls HastraNavEngine.getRate() at a specific block via eth_call.
+func (c *rpcClient) callGetRate(blockNum uint64, navEngine string) (*big.Int, error) {
+	payload, err := c.call("eth_call", []interface{}{
+		map[string]string{"to": navEngine, "data": getRateSelector},
+		fmt.Sprintf("0x%x", blockNum),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var hexVal string
+	if err := json.Unmarshal(payload, &hexVal); err != nil {
+		return nil, err
+	}
+	if hexVal == "0x" || hexVal == "" {
+		return big.NewInt(0), nil
+	}
+	return hexToBig(hexVal), nil
+}
+
+func locateBlockRange(client *rpcClient, startTS, endTS int64) (uint64, uint64, error) {
+	raw, err := client.call("eth_blockNumber", []interface{}{})
+	if err != nil {
+		return 0, 0, err
+	}
+	var latestHex string
+	if err := json.Unmarshal(raw, &latestHex); err != nil {
+		return 0, 0, err
+	}
+	latest, err := hexToUint64(latestHex)
+	if err != nil {
+		return 0, 0, err
+	}
+	startB, err := lowerBoundBlock(client, latest, startTS)
+	if err != nil {
+		return 0, 0, err
+	}
+	endExcl, err := upperBoundBlock(client, startB, latest, endTS)
+	if err != nil {
+		return 0, 0, err
+	}
+	endB := endExcl
+	if endExcl > 0 {
+		endB = endExcl - 1
+	}
+	if endB < startB {
+		endB = startB
+	}
+	return startB, endB, nil
+}
+
+func lowerBoundBlock(client *rpcClient, latest uint64, target int64) (uint64, error) {
+	lo, hi := uint64(0), latest
+	for lo < hi {
+		mid := (lo + hi) / 2
+		ts, err := client.blockTimestamp(mid)
+		if err != nil {
+			return 0, err
+		}
+		if ts < target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
+}
+
+func upperBoundBlock(client *rpcClient, start, latest uint64, target int64) (uint64, error) {
+	lo, hi := start, latest
+	for lo < hi {
+		mid := (lo + hi) / 2
+		ts, err := client.blockTimestamp(mid)
+		if err != nil {
+			return 0, err
+		}
+		if ts <= target {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo, nil
+}
+
+func (c *rpcClient) blockTimestamp(blockNumber uint64) (int64, error) {
+	payload, err := c.call("eth_getBlockByNumber", []interface{}{fmt.Sprintf("0x%x", blockNumber), false})
+	if err != nil {
+		return 0, err
+	}
+	var b blockResp
+	if err := json.Unmarshal(payload, &b); err != nil {
+		return 0, err
+	}
+	if b.Timestamp == "" {
+		return 0, errors.New("missing block timestamp")
+	}
+	ts, err := hexToUint64(b.Timestamp)
+	return int64(ts), err
+}
+
+func (c *rpcClient) blockTime(blockHash string) (time.Time, error) {
+	payload, err := c.call("eth_getBlockByHash", []interface{}{blockHash, false})
+	if err != nil {
+		return time.Time{}, err
+	}
+	var b blockResp
+	if err := json.Unmarshal(payload, &b); err != nil {
+		return time.Time{}, err
+	}
+	ts, err := hexToUint64(b.Timestamp)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return time.Unix(int64(ts), 0).UTC(), nil
+}
+
+const logsChunkSize = uint64(9_999) // stay under 10k limit
+
+func (c *rpcClient) logs(startBlock, endBlock uint64, address string, topics []interface{}) ([]logEntry, error) {
+	var all []logEntry
+	for lo := startBlock; lo <= endBlock; lo += logsChunkSize + 1 {
+		hi := lo + logsChunkSize
+		if hi > endBlock {
+			hi = endBlock
+		}
+		chunk, err := c.logsChunk(lo, hi, address, topics)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, chunk...)
+	}
+	return all, nil
+}
+
+func (c *rpcClient) logsChunk(startBlock, endBlock uint64, address string, topics []interface{}) ([]logEntry, error) {
+	payload, err := c.call("eth_getLogs", []interface{}{map[string]interface{}{
+		"fromBlock": fmt.Sprintf("0x%x", startBlock),
+		"toBlock":   fmt.Sprintf("0x%x", endBlock),
+		"address":   address,
+		"topics":    topics,
+	}})
+	if err != nil {
+		return nil, err
+	}
+	var entries []logEntry
+	return entries, json.Unmarshal(payload, &entries)
+}
+
+func (c *rpcClient) call(method string, params []interface{}) (json.RawMessage, error) {
+	c.nextID++
+	body, err := json.Marshal(rpcRequest{JSONRPC: "2.0", ID: c.nextID, Method: method, Params: params})
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Post(c.url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	if resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("rpc status %s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var decoded rpcResponse
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return nil, err
+	}
+	if decoded.Error != nil {
+		return nil, fmt.Errorf("rpc error %d: %s", decoded.Error.Code, decoded.Error.Message)
+	}
+	return decoded.Result, nil
+}
+
+// ── Formatting helpers ────────────────────────────────────────────────────────
+
+// format6 renders a 6-decimal raw integer (e.g. USDC/wYLDS units) as "whole.frac".
+func format6(v *big.Int) string {
+	if v == nil {
+		return "n/a"
+	}
+	denom := big.NewInt(1_000_000)
+	whole := new(big.Int).Div(new(big.Int).Set(v), denom)
+	frac := new(big.Int).Mod(new(big.Int).Set(v), denom)
+	return fmt.Sprintf("%s.%06s", whole, frac)
+}
+
+// formatNav renders a 1e18-scaled NAV as a full 18-decimal string.
+func formatNav(v *big.Int) string {
+	if v == nil {
+		return "n/a"
+	}
+	whole := new(big.Int).Div(new(big.Int).Set(v), navPrecision)
+	frac := new(big.Int).Mod(new(big.Int).Set(v), navPrecision)
+	return fmt.Sprintf("%s.%018s", whole, frac)
+}
+
+// ── Encoding helpers ──────────────────────────────────────────────────────────
+
+func parseWord(data string, index int) *big.Int {
+	clean := strings.TrimPrefix(data, "0x")
+	start, end := index*64, (index+1)*64
+	if len(clean) < end {
+		return big.NewInt(0)
+	}
+	return hexToBig("0x" + clean[start:end])
+}
+
+func hexToBig(value string) *big.Int {
+	result := new(big.Int)
+	result.SetString(strings.TrimPrefix(value, "0x"), 16)
+	return result
+}
+
+func hexToUint64(value string) (uint64, error) {
+	parsed, ok := new(big.Int).SetString(strings.TrimPrefix(value, "0x"), 16)
+	if !ok {
+		return 0, fmt.Errorf("invalid hex %q", value)
+	}
+	return parsed.Uint64(), nil
+}
+
+func addressTopic(addr string) string {
+	return "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(strings.ToLower(addr), "0x")
+}
+
+func topicAddress(topic string) string {
+	clean := strings.TrimPrefix(topic, "0x")
+	if len(clean) < 40 {
+		return "0x" + clean
+	}
+	return "0x" + clean[len(clean)-40:]
+}
+
+func getenv(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func fatal(format string, args ...interface{}) {
+	_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+// suppress unused import warning from linters
+func init() { _ = hex.EncodeToString }
