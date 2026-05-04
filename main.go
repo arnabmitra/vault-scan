@@ -131,6 +131,24 @@ type navRateEvent struct {
 	TVL       *big.Int
 }
 
+// ── Heatmap types ─────────────────────────────────────────────────────────────
+
+const defaultHeatmapAddress = "0x5f134E02dbDd7514E0E166f8D55BB2E6D06659b3"
+const heatmapLookbackDays = 90 // rolling window for heatmap
+
+type calendarDay struct {
+	Day   int    // 1-31; 0 = empty padding cell
+	Count int
+	Date  string // "2006-01-02" for tooltip
+}
+
+type calendarMonth struct {
+	Name  string
+	Year  int
+	Total int
+	Weeks [][]calendarDay // rows of 7 days Mon→Sun
+}
+
 const tmplHTML = `
 <!DOCTYPE html>
 <html>
@@ -154,7 +172,7 @@ const tmplHTML = `
 <body>
     <div class="container">
         <h1>Vault NAV Dashboard</h1>
-        
+        <p style="margin-bottom:16px;"><a href="/heatmap" style="color:#38bdf8;text-decoration:none;">📊 Activity Heatmap →</a></p>
         <div class="chart-container">
             <canvas id="navChart"></canvas>
         </div>
@@ -248,6 +266,114 @@ const tmplHTML = `
             }
         });
     </script>
+</body>
+</html>
+`
+
+// ── Activity page HTML template ───────────────────────────────────────────────
+
+const heatmapHTML = `
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Address Activity</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 20px; background: #0f172a; color: #f8fafc; }
+        h1, h2 { color: #38bdf8; }
+        a { color: #38bdf8; text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .container { max-width: 1400px; margin: 0 auto; }
+        .address-form { display: flex; gap: 10px; align-items: center; margin: 20px 0; flex-wrap: wrap; }
+        .address-form input {
+            flex: 1; min-width: 380px; padding: 10px 14px;
+            background: #1e293b; border: 1px solid #334155; border-radius: 6px;
+            color: #f8fafc; font-size: 14px; font-family: monospace;
+        }
+        .address-form input:focus { outline: none; border-color: #38bdf8; }
+        .address-form button {
+            padding: 10px 22px; background: #0284c7; border: none; border-radius: 6px;
+            color: white; font-size: 14px; cursor: pointer;
+        }
+        .address-form button:hover { background: #0369a1; }
+        .meta { color: #94a3b8; font-size: 13px; margin: 6px 0; }
+        .badge { background: #1e293b; border: 1px solid #334155; border-radius: 4px; padding: 3px 10px; font-size: 12px; color: #94a3b8; margin-right: 6px; }
+        table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 13px; }
+        th, td { border: 1px solid #334155; padding: 9px 12px; text-align: left; }
+        th { background: #1e293b; color: #cbd5e1; white-space: nowrap; }
+        tr:nth-child(even)  { background: #0f172a; }
+        tr:nth-child(odd)   { background: #1e293b; }
+        .mono { font-family: monospace; font-size: 12px; }
+        .tag { display: inline-block; padding: 2px 8px; border-radius: 4px; font-size: 11px; font-weight: bold; }
+        .tag-deposit  { background: #14532d; color: #86efac; }
+        .tag-withdraw { background: #7c2d12; color: #fdba74; }
+        .tag-transfer { background: #1e3a5f; color: #93c5fd; }
+        .tag-rewards  { background: #3b0764; color: #d8b4fe; }
+        .tag-other    { background: #1e293b; color: #94a3b8; }
+        .error { color: #ef4444; margin: 20px 0; }
+        .note { background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 12px 16px; margin: 16px 0; font-size: 12px; color: #94a3b8; }
+        .note strong { color: #cbd5e1; }
+        .empty-msg { color: #64748b; text-align: center; padding: 40px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h1>Address Activity</h1>
+    <p><a href="/">← Back to NAV Dashboard</a></p>
+
+    <form class="address-form" method="GET" action="/heatmap">
+        <input type="text" name="address" placeholder="0x..." value="{{.Address}}" spellcheck="false" autocomplete="off" />
+        <button type="submit">Load</button>
+    </form>
+
+    <div class="note">
+        <strong>Scanning:</strong> Vault &amp; YieldVault contracts for
+        <span class="tag tag-deposit">Deposit</span>
+        <span class="tag tag-withdraw">Withdraw</span>
+        <span class="tag tag-transfer">Transfer</span>
+        <span class="tag tag-rewards">Rewards</span>
+        events where this address appears in any topic.
+        Lookback: <strong>last {{.Days}} days</strong> (~{{.BlocksBack}} blocks).
+    </div>
+
+    {{if .Error}}
+        <p class="error">⚠ {{.Error}}</p>
+    {{else}}
+        <p class="meta">
+            <span class="badge">{{len .Events}} events found</span>
+            Address: <span class="mono">{{.Address}}</span>
+        </p>
+
+        <table>
+            <tr>
+                <th>Date (UTC)</th>
+                <th>Block</th>
+                <th>Tx Hash</th>
+                <th>Contract</th>
+                <th>Event</th>
+                <th>From / Sender</th>
+                <th>To / Receiver</th>
+                <th>Assets</th>
+                <th>Shares</th>
+            </tr>
+            {{range .Events}}
+            <tr>
+                <td class="mono">{{.Timestamp.Format "2006-01-02 15:04"}}</td>
+                <td class="mono">{{.Block}}</td>
+                <td class="mono"><a href="https://etherscan.io/tx/{{.TxHash}}" target="_blank">{{slice .TxHash 0 10}}…</a></td>
+                <td>{{.ContractLabel}}</td>
+                <td><span class="tag tag-{{.EventClass}}">{{.EventType}}</span></td>
+                <td class="mono">{{if .From}}<a href="https://etherscan.io/address/{{.From}}" target="_blank">{{slice .From 0 10}}…</a>{{end}}</td>
+                <td class="mono">{{if .To}}<a href="https://etherscan.io/address/{{.To}}" target="_blank">{{slice .To 0 10}}…</a>{{end}}</td>
+                <td class="mono">{{.Assets}}</td>
+                <td class="mono">{{.Shares}}</td>
+            </tr>
+            {{else}}
+            <tr><td colspan="9" class="empty-msg">No events found for this address in the last {{.Days}} days.</td></tr>
+            {{end}}
+        </table>
+    {{end}}
+</div>
 </body>
 </html>
 `
@@ -381,12 +507,246 @@ func main() {
 		}
 	})
 
+	// ── Address activity handler ──────────────────────────────────────────────
+	http.HandleFunc("/heatmap", func(w http.ResponseWriter, r *http.Request) {
+		addr := r.URL.Query().Get("address")
+		if addr == "" {
+			addr = defaultHeatmapAddress
+		}
+
+		blocksBack := uint64(heatmapLookbackDays) * 24 * 300
+
+		type pageData struct {
+			Address       string
+			Days          int
+			BlocksBack    uint64
+			Events        []activityRow
+			Error         string
+		}
+
+		tmpl, err := template.New("heatmap").Funcs(template.FuncMap{
+			"slice": func(s string, i, j int) string {
+				if j > len(s) {
+					j = len(s)
+				}
+				return s[i:j]
+			},
+		}).Parse(heatmapHTML)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+
+		events, err := collectAddressActivity(client, addr, vault, yieldVault, heatmapLookbackDays)
+		if err != nil {
+			_ = tmpl.Execute(w, pageData{Address: addr, Days: heatmapLookbackDays, BlocksBack: blocksBack, Error: err.Error()})
+			return
+		}
+
+		if err := tmpl.Execute(w, pageData{
+			Address:    addr,
+			Days:       heatmapLookbackDays,
+			BlocksBack: blocksBack,
+			Events:     events,
+		}); err != nil {
+			fmt.Printf("heatmap template error: %v\n", err)
+		}
+	})
+
 	port := getenv("PORT", "8080")
 	fmt.Printf("Listening on :%s\n", port)
 	if err := http.ListenAndServe(":"+port, nil); err != nil {
 		fmt.Printf("HTTP server error: %v\n", err)
 	}
 }
+
+// ── Heatmap / address activity ────────────────────────────────────────────────
+
+// activityRow is one vault event involving the queried address.
+type activityRow struct {
+	TxHash        string
+	Block         uint64
+	Timestamp     time.Time
+	ContractLabel string // "Vault" or "YieldVault"
+	EventType     string // "Deposit", "Withdraw", "Transfer", "Rewards"
+	EventClass    string // css class suffix
+	From          string // full address
+	To            string
+	Assets        string
+	Shares        string
+}
+
+// collectAddressActivity fetches all vault/yieldVault events involving addr
+// over the last lookbackDays days and returns them sorted by block ascending.
+func collectAddressActivity(client *rpcClient, addr, vault, yieldVault string, lookbackDays int) ([]activityRow, error) {
+	addr = strings.ToLower(addr)
+	paddedAddr := "0x" + strings.Repeat("0", 24) + strings.TrimPrefix(addr, "0x")
+
+	// Get latest block (no binary search needed)
+	raw, err := client.call("eth_blockNumber", []interface{}{})
+	if err != nil {
+		return nil, fmt.Errorf("eth_blockNumber: %w", err)
+	}
+	var latestHex string
+	if err := json.Unmarshal(raw, &latestHex); err != nil {
+		return nil, err
+	}
+	latest, _ := hexToUint64(latestHex)
+
+	blocksBack := uint64(lookbackDays) * 24 * 300
+	startBlock := uint64(0)
+	if latest > blocksBack {
+		startBlock = latest - blocksBack
+	}
+	startTime := time.Now().Add(-time.Duration(lookbackDays) * 24 * time.Hour)
+
+	allTopics := []interface{}{
+		[]string{transferTopic, depositTopic, withdrawTopic, rewardsTopic},
+	}
+
+	contractMap := map[string]string{
+		vault:      "Vault",
+		yieldVault: "YieldVault",
+	}
+
+	// Collect unique blocks we need timestamps for
+	blockTimes := make(map[uint64]time.Time)
+
+	var raw2 []logEntry
+	for contract, label := range contractMap {
+		logs, err := client.logs(startBlock, latest, contract, allTopics)
+		if err != nil {
+			return nil, fmt.Errorf("logs for %s (%s): %w", label, contract, err)
+		}
+		raw2 = append(raw2, logs...)
+	}
+
+	// Filter events that involve the target address
+	var matched []logEntry
+	for _, lg := range raw2 {
+		for _, t := range lg.Topics {
+			if strings.EqualFold(t, paddedAddr) {
+				matched = append(matched, lg)
+				bn, _ := hexToUint64(lg.BlockNumber)
+				blockTimes[bn] = time.Time{} // mark for timestamp fetch
+				break
+			}
+		}
+	}
+
+	// Fetch timestamps for unique blocks (small set)
+	for bn := range blockTimes {
+		ts, err := client.blockTimestamp(bn)
+		if err != nil {
+			// Fall back to interpolation
+			blockTimes[bn] = interpolateBlockDate(bn, startBlock, latest, startTime, time.Now())
+		} else {
+			blockTimes[bn] = time.Unix(ts, 0).UTC()
+		}
+	}
+
+	// Build rows
+	var rows []activityRow
+	seen := make(map[string]bool) // deduplicate same txhash+topic
+	for _, lg := range matched {
+		bn, _ := hexToUint64(lg.BlockNumber)
+		key := lg.TransactionHash + lg.Topics[0]
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+
+		label := contractMap[strings.ToLower(lg.Address)]
+
+		var evType, evClass string
+		var from, to, assets, shares string
+		switch lg.Topics[0] {
+		case depositTopic:
+			evType, evClass = "Deposit", "deposit"
+			if len(lg.Topics) > 1 {
+				from = topicToAddr(lg.Topics[1])
+			}
+			if len(lg.Topics) > 2 {
+				to = topicToAddr(lg.Topics[2])
+			}
+			assets = formatTokenAmount(parseWord(lg.Data, 0))
+			shares = formatTokenAmount(parseWord(lg.Data, 1))
+		case withdrawTopic:
+			evType, evClass = "Withdraw", "withdraw"
+			if len(lg.Topics) > 1 {
+				from = topicToAddr(lg.Topics[1])
+			}
+			if len(lg.Topics) > 2 {
+				to = topicToAddr(lg.Topics[2])
+			}
+			assets = formatTokenAmount(parseWord(lg.Data, 0))
+			shares = formatTokenAmount(parseWord(lg.Data, 1))
+		case transferTopic:
+			evType, evClass = "Transfer", "transfer"
+			if len(lg.Topics) > 1 {
+				from = topicToAddr(lg.Topics[1])
+			}
+			if len(lg.Topics) > 2 {
+				to = topicToAddr(lg.Topics[2])
+			}
+			shares = formatTokenAmount(parseWord(lg.Data, 0))
+		default:
+			evType, evClass = "Rewards", "rewards"
+		}
+
+		rows = append(rows, activityRow{
+			TxHash:        lg.TransactionHash,
+			Block:         bn,
+			Timestamp:     blockTimes[bn],
+			ContractLabel: label,
+			EventType:     evType,
+			EventClass:    evClass,
+			From:          from,
+			To:            to,
+			Assets:        assets,
+			Shares:        shares,
+		})
+	}
+
+	sort.Slice(rows, func(i, j int) bool { return rows[i].Block < rows[j].Block })
+	return rows, nil
+}
+
+// topicToAddr extracts a checksummed-ish address from a 32-byte topic.
+func topicToAddr(topic string) string {
+	if len(topic) < 42 {
+		return topic
+	}
+	return "0x" + topic[len(topic)-40:]
+}
+
+// formatTokenAmount renders a raw 18-decimal big.Int as a readable string.
+func formatTokenAmount(v *big.Int) string {
+	if v == nil {
+		return ""
+	}
+	whole := new(big.Int).Div(new(big.Int).Set(v), navPrecision)
+	frac := new(big.Int).Mod(new(big.Int).Set(v), navPrecision)
+	fracStr := fmt.Sprintf("%018d", frac)
+	// Trim trailing zeros for readability
+	fracStr = strings.TrimRight(fracStr, "0")
+	if fracStr == "" {
+		return whole.String()
+	}
+	return whole.String() + "." + fracStr
+}
+
+// interpolateBlockDate estimates the date of a block by linear interpolation.
+func interpolateBlockDate(blockNum, startBlock, endBlock uint64, startTime, endTime time.Time) time.Time {
+	if endBlock <= startBlock {
+		return startTime
+	}
+	ratio := float64(blockNum-startBlock) / float64(endBlock-startBlock)
+	return startTime.Add(time.Duration(float64(endTime.Sub(startTime)) * ratio))
+}
+
+// ── Heatmap / address activity ────────────────────────────────────────────────
 
 // ── Data collection ───────────────────────────────────────────────────────────
 
