@@ -194,6 +194,9 @@ const tmplHTML = `
 
     <script>
         const ctx = document.getElementById('navChart').getContext('2d');
+        const navFullValues = [
+            {{range .NavRates}}'{{formatNavFull .Rate}}',{{end}}
+        ];
         const data = {
             labels: [
                 {{range .NavRates}}'{{.Timestamp.Format "Jan 02 15:04"}}',{{end}}
@@ -218,7 +221,14 @@ const tmplHTML = `
                 responsive: true,
                 maintainAspectRatio: false,
                 plugins: {
-                    legend: { labels: { color: '#f8fafc' } }
+                    legend: { labels: { color: '#f8fafc' } },
+                    tooltip: {
+                        callbacks: {
+                            label: function(context) {
+                                return 'NAV: ' + navFullValues[context.dataIndex];
+                            }
+                        }
+                    }
                 },
                 scales: {
                     x: {
@@ -226,7 +236,12 @@ const tmplHTML = `
                         grid: { color: '#334155' }
                     },
                     y: {
-                        ticks: { color: '#cbd5e1' },
+                        ticks: {
+                            color: '#cbd5e1',
+                            callback: function(value) {
+                                return parseFloat(value).toFixed(18);
+                            }
+                        },
                         grid: { color: '#334155' }
                     }
                 }
@@ -342,6 +357,7 @@ func main() {
 				val, _ := new(big.Float).Quo(f, p).Float64()
 				return val
 			},
+			"formatNavFull": formatNav, // exact 18-decimal string for display
 		}).Parse(tmplHTML)
 
 		if err != nil {
